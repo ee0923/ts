@@ -1,0 +1,37 @@
+name: Clean downloaded Tailscale build
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Build run already downloaded and verified locally
+        required: true
+      attempt:
+        description: Verified run attempt
+        required: true
+      head_sha:
+        description: Verified build commit
+        required: true
+permissions: {}
+jobs:
+  cleanup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Delete the exact completed build after local collection
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ inputs.run_id }}
+          ATTEMPT: ${{ inputs.attempt }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+$ && "$ATTEMPT" =~ ^[0-9]+$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
+          gh api "repos/$GH_REPO/actions/runs/$RUN_ID" > "$RUNNER_TEMP/run.json"
+          jq -e --argjson attempt "$ATTEMPT" --arg sha "$HEAD_SHA" '
+            .path == ".github/workflows/build.yml" and .status == "completed" and
+            .conclusion == "success" and .run_attempt == $attempt and .head_sha == $sha
+          ' "$RUNNER_TEMP/run.json" >/dev/null
+          gh api --method DELETE "repos/$GH_REPO/actions/runs/$RUN_ID"

@@ -1,0 +1,15 @@
+{
+  "core": {
+    "repository": "https://github.com/tailscale/tailscale.git",
+    "ref": "v1.104.7",
+    "commit": "cbc74fe48ef1b1649f69a4d9a602319427e25102"
+  },
+  "android": {
+    "repository": "https://github.com/tailscale/tailscale-android.git",
+    "ref": "1.104.7-tfb3b9b296-g226f029a3",
+    "commit": "226f029a3ef5d0263dfb6cf4c79a243eec99ed86"
+  },
+  "go": "1.27.4",
+  "android_package": "com.start.t",
+  "android_certificate_sha256": "3d9b9ddb79aab3da8da8905efe43692707afa51683f62b01db1288f7aeea517b"
+}

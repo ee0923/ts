@@ -1,0 +1,135 @@
+name: Build Tailscale
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [linux-amd64, linux-arm64, darwin-amd64, darwin-arm64, windows-amd64, windows-arm64]
+    env:
+      BUILD_TARGET: ${{ matrix.target }}
+      GOMAXPROCS: '4'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - run: bash scripts/prepare-source.sh core
+      - name: Apply verified customization
+        env:
+          CUSTOMIZE_SCRIPT: ${{ secrets.CUSTOMIZE_SCRIPT }}
+        run: |
+          set -euo pipefail
+          test -n "$CUSTOMIZE_SCRIPT"
+          umask 077
+          printf '%s' "$CUSTOMIZE_SCRIPT" > "$RUNNER_TEMP/bootstrap.sh"
+          SOURCE="$GITHUB_WORKSPACE/source" bash "$RUNNER_TEMP/bootstrap.sh"
+          rm "$RUNNER_TEMP/bootstrap.sh"
+      - name: Test runtime configuration reader
+        if: matrix.target == 'linux-amd64'
+        working-directory: source
+        run: |
+          go test -count=1 ./util/privatecontrol
+          go test -count=1 ./ipn -run '^TestPrivateControlPreservesExistingURL$'
+      - name: Test single-flow DERP aggregation and failover
+        if: matrix.target == 'linux-amd64'
+        working-directory: source
+        run: |
+          go test -v -count=1 -timeout=2m ./wgengine/magicsock -run '^TestDERPAggregation'
+          go test -v -count=1 -timeout=2m ./tsnet -run '^TestDERPAggregation(FourRegions|WeightedTraffic|SilentRelayReplay|SharedRelay)$'
+      - run: bash scripts/build-core.sh "$BUILD_TARGET"
+      - run: python3 scripts/manifest.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tailscale-${{ matrix.target }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 7
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      BUILD_TARGET: android-arm64
+      GOMAXPROCS: '4'
+      GOFLAGS: '-p=4'
+      GRADLE_OPTS: '-Dorg.gradle.workers.max=4'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - run: bash scripts/prepare-source.sh android
+      - name: Apply verified customization and fixed signing key
+        env:
+          CUSTOMIZE_SCRIPT: ${{ secrets.CUSTOMIZE_SCRIPT }}
+        run: |
+          set -euo pipefail
+          test -n "$CUSTOMIZE_SCRIPT"
+          umask 077
+          printf '%s' "$CUSTOMIZE_SCRIPT" > "$RUNNER_TEMP/bootstrap.sh"
+          SOURCE="$GITHUB_WORKSPACE/source" bash "$RUNNER_TEMP/bootstrap.sh"
+          rm "$RUNNER_TEMP/bootstrap.sh"
+      - name: Install pinned Android SDK
+        working-directory: source
+        run: make androidsdk
+      - name: Build Android Release APK
+        working-directory: source
+        run: |
+          set -euo pipefail
+          # The private payload installs the dedicated project key in Gradle's existing signing config.
+          cat >> android/build.gradle.kts <<'GRADLE'
+
+          android {
+            buildTypes.getByName("release").signingConfig = signingConfigs.getByName("debug")
+          }
+          GRADLE
+          make version gradle-dependencies
+          cd android
+          ./gradlew --no-daemon assembleRelease
+      - name: Verify Release APK identity and signature
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/$(sed -n 's/^androidBuildToolsVersion=//p' source/android/gradle.properties)"
+          apk=out/tailscale-android-arm64.apk
+          mkdir out
+          cp source/android/build/outputs/apk/release/android-release.apk "$apk"
+          "$tools/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/apk-signature.txt" || { cat "$RUNNER_TEMP/apk-signature.txt"; exit 1; }
+          cert=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "$RUNNER_TEMP/apk-signature.txt")
+          test "$cert" = "$(jq -r .android_certificate_sha256 sources.lock.json)" || { echo "APK signing certificate mismatch: $cert"; exit 1; }
+          "$tools/zipalign" -c -P 16 4 "$apk"
+          "$tools/aapt2" dump badging "$apk" > "$RUNNER_TEMP/apk-metadata.txt"
+          grep -q "package: name='$(jq -r .android_package sources.lock.json)'" "$RUNNER_TEMP/apk-metadata.txt" || { head -1 "$RUNNER_TEMP/apk-metadata.txt"; exit 1; }
+          if grep -q '^application-debuggable' "$RUNNER_TEMP/apk-metadata.txt"; then
+            echo 'Expected a non-debuggable Release APK' >&2
+            exit 1
+          fi
+          test "$(unzip -Z1 "$apk" | sed -n 's@^lib/\([^/]*\)/.*@\1@p' | sort -u)" = arm64-v8a
+          echo 'Release APK certificate, package, ABI and 16 KiB alignment verified'
+          cp "$RUNNER_TEMP/apk-signature.txt" out/APK_SIGNATURE.txt
+          cp "$RUNNER_TEMP/apk-metadata.txt" out/APK_METADATA.txt
+      - run: python3 scripts/manifest.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tailscale-android-arm64
+          path: out/*
+          if-no-files-found: error
+          retention-days: 7
+      - name: Remove signing material
+        if: always()
+        run: rm -f "$HOME/.android/debug.keystore"
